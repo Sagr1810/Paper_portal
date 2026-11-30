@@ -253,6 +253,7 @@ class ExamConfigOut(BaseModel):
     sections_config: Any
     co_targets: Optional[Any] = None
     blooms_targets: Optional[Any] = None
+    college_id: Optional[int] = None
     is_active: bool
 
     model_config = {"from_attributes": True}

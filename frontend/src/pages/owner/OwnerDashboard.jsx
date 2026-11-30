@@ -1,3 +1,5 @@
+import { useState as _useState, useEffect as _useEffect } from 'react'
+import { templateAdminApi } from '../../api/endpoints'
 import React, { useState, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import Layout from '../../components/Layout'
@@ -305,7 +307,7 @@ export default function OwnerDashboard() {
     onError: (e) => toast.error(e.response?.data?.detail || 'Failed to add CO'),
   })
 
-  const TABS = ['overview', 'colleges', 'departments', 'users', 'subjects', 'audit']
+  const TABS = ['overview', 'colleges', 'departments', 'users', 'subjects', 'templates', 'audit']
 
   return (
     <Layout>
@@ -1103,6 +1105,7 @@ export default function OwnerDashboard() {
 
         {/* ── Departments ──────────────────────────────────────────────── */}
         {/* ── Colleges ─────────────────────────────────────────────────── */}
+        {activeTab === 'templates' && <OwnerTemplatesPanel colleges={colleges} />}
         {activeTab === 'colleges' && (
           <div className="card space-y-4">
             <div className="flex items-center justify-between">
@@ -1335,5 +1338,199 @@ export default function OwnerDashboard() {
         )}
       </div>
     </Layout>
+  )
+}
+
+
+function OwnerTemplatesPanel({ colleges = [] }) {
+  const [list, setList] = _useState([])
+  const [f, setF] = _useState({ college_id: '', exam_type: 'end_semester', name: '', duration_minutes: '180', instructions: '' })
+  const [file, setFile] = _useState(null)
+  const [report, setReport] = _useState(null)
+  const [busy, setBusy] = _useState(false)
+  const [msg, setMsg] = _useState('')
+  const load = () => masterApi.examConfigs().then(r => setList(r.data || [])).catch(() => {})
+  _useEffect(() => { load() }, [])
+  const cname = (id) => (id ? (colleges.find(c => c.id === id)?.name || ('College ' + id)) : 'All colleges')
+
+  const run = async (dry) => {
+    if (!file) { setMsg('Choose a CSV file first'); return }
+    const fd = new FormData()
+    fd.append('college_id', f.college_id)
+    fd.append('exam_type', f.exam_type)
+    fd.append('name', f.name)
+    fd.append('duration_minutes', f.duration_minutes || '180')
+    fd.append('instructions', f.instructions)
+    fd.append('file', file)
+    setBusy(true); setMsg('')
+    try {
+      const r = await templateAdminApi.upload(fd, dry)
+      if (dry) setReport(r.data)
+      else { setMsg('Template saved.'); setReport(null); setFile(null); load() }
+    } catch (e) {
+      const d = e.response?.data?.detail
+      if (d && typeof d === 'object' && d.errors) setReport({ ok: false, errors: d.errors, warnings: d.warnings || [], summary: null })
+      else setMsg(typeof d === 'string' ? d : 'Upload failed')
+    } finally { setBusy(false) }
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="card max-w-3xl">
+        <h3 className="font-semibold mb-1">Upload a college template</h3>
+        <p className="text-xs text-gray-500 mb-3">Use the mark-scheme CSV layout (Que, Mark, ... MARKS). Only the slots and marks are read. CO and Bloom's come from each paper's subject and the standard targets.</p>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="label">College</label>
+            <select className="input" value={f.college_id} onChange={e => { setF({ ...f, college_id: e.target.value }); setReport(null) }}>
+              <option value="">All colleges</option>
+              {colleges.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="label">Exam type</label>
+            <select className="input" value={f.exam_type} onChange={e => { setF({ ...f, exam_type: e.target.value }); setReport(null) }}>
+              <option value="mid_semester">Mid Semester</option>
+              <option value="remedial">Remedial</option>
+              <option value="end_semester">End Semester</option>
+            </select>
+          </div>
+          <div>
+            <label className="label">Template name</label>
+            <input className="input" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} />
+          </div>
+          <div>
+            <label className="label">Duration (minutes)</label>
+            <input className="input" type="number" value={f.duration_minutes} onChange={e => setF({ ...f, duration_minutes: e.target.value })} />
+          </div>
+        </div>
+        <div className="mt-3 text-xs text-gray-600">Bloom's targets are the same standard bell curve for every college (set by exam type). CO targets come from each subject's syllabus.</div>
+        <div className="flex items-center gap-2 mt-3">
+          <input type="file" accept=".csv" onChange={e => { setFile(e.target.files?.[0] || null); setReport(null) }} />
+        </div>
+        <div className="flex gap-2 mt-3">
+          <button className="btn-secondary text-sm" disabled={busy || !file} onClick={() => run(true)}>{busy ? 'Working…' : 'Check file'}</button>
+          <button className="btn-primary text-sm" disabled={busy || !report?.ok || !f.name.trim()} onClick={() => run(false)}>Save template</button>
+        </div>
+        {msg && <div className="text-xs mt-2 text-gray-700">{msg}</div>}
+        {report && (
+          <div className="mt-3 space-y-2 text-xs">
+            {report.errors?.length > 0 && <div className="text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{report.errors.map((e, i) => <div key={i}>• {e}</div>)}</div>}
+            {report.warnings?.length > 0 && <div className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">{report.warnings.map((w, i) => <div key={i}>• {w}</div>)}</div>}
+            {report.summary && (
+              <div className="border border-gray-200 rounded-lg px-3 py-2">
+                <div className="font-semibold mb-1">{report.summary.slots} slots, {report.summary.total_marks} marks in total</div>
+                {report.summary.sections.map((s, i) => <div key={i}>{s.name}: {s.main_slots} main + {s.or_slots} OR slots, {s.marks}m</div>)}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      <TemplateListManager colleges={colleges} list={list} reload={load} />
+    </div>
+  )
+}
+
+function TemplateListManager({ colleges = [], list = [], reload }) {
+  const [q, setQ] = _useState('')
+  const [fc, setFc] = _useState('')
+  const [ft, setFt] = _useState('')
+  const [sel, setSel] = _useState([])
+  const [edit, setEdit] = _useState(null)
+  const [msg, setMsg] = _useState('')
+  const cname = (id) => (id ? (colleges.find(c => c.id === id)?.name || ('College ' + id)) : 'All colleges')
+  const shown = list.filter(t =>
+    (!q || t.name.toLowerCase().includes(q.toLowerCase())) &&
+    (!ft || t.exam_type === ft) &&
+    (fc === '' || (fc === 'none' ? !t.college_id : String(t.college_id) === fc)))
+  const allSel = shown.length > 0 && shown.every(t => sel.includes(t.id))
+  const toggle = (id) => setSel(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id])
+  const errText = (e) => { const d = e.response?.data?.detail; return typeof d === 'string' ? d : 'Failed' }
+
+  const remove = async (ids) => {
+    if (!ids.length) return
+    if (!window.confirm(`Delete ${ids.length} template(s)? Papers already made from them are not affected.`)) return
+    try {
+      await templateAdminApi.bulkRemove(ids)
+      setSel([]); setMsg(`${ids.length} template(s) deleted.`); reload()
+    } catch (e) { setMsg(errText(e)) }
+  }
+  const save = async () => {
+    try {
+      await templateAdminApi.update(edit.id, {
+        name: edit.name, exam_type: edit.exam_type,
+        college_id: edit.college_id ? parseInt(edit.college_id, 10) : null,
+        all_colleges: !edit.college_id,
+        duration_minutes: parseInt(edit.duration_minutes, 10) || null,
+        instructions: edit.instructions || '',
+      })
+      setEdit(null); setMsg('Template updated.'); reload()
+    } catch (e) { setMsg(errText(e)) }
+  }
+
+  return (
+    <div className="card max-w-3xl">
+      <h3 className="font-semibold mb-2">Templates ({shown.length} of {list.length})</h3>
+      <div className="flex flex-wrap gap-2 mb-2">
+        <input className="input text-xs w-44" placeholder="Search name…" value={q} onChange={e => setQ(e.target.value)} />
+        <select className="input text-xs w-40" value={fc} onChange={e => setFc(e.target.value)}>
+          <option value="">All colleges (filter)</option>
+          <option value="none">Only "All colleges" templates</option>
+          {colleges.map(c => <option key={c.id} value={String(c.id)}>{c.name}</option>)}
+        </select>
+        <select className="input text-xs w-36" value={ft} onChange={e => setFt(e.target.value)}>
+          <option value="">All exam types</option>
+          <option value="mid_semester">Mid Semester</option>
+          <option value="remedial">Remedial</option>
+          <option value="end_semester">End Semester</option>
+        </select>
+        <button className="btn-secondary text-xs" disabled={!sel.length} onClick={() => remove(sel)}>Delete selected ({sel.length})</button>
+      </div>
+      {msg && <div className="text-xs text-gray-700 mb-2">{msg}</div>}
+      <table className="w-full text-xs">
+        <thead><tr className="bg-gray-50 text-left">
+          <th className="px-2 py-1 w-6"><input type="checkbox" checked={allSel} onChange={() => setSel(allSel ? [] : shown.map(t => t.id))} /></th>
+          <th className="px-2 py-1">Name</th><th className="px-2 py-1">College</th><th className="px-2 py-1">Type</th><th className="px-2 py-1">Marks</th><th className="px-2 py-1"></th>
+        </tr></thead>
+        <tbody>
+          {shown.map(t => (
+            <tr key={t.id} className="border-t border-gray-100">
+              <td className="px-2 py-1"><input type="checkbox" checked={sel.includes(t.id)} onChange={() => toggle(t.id)} /></td>
+              <td className="px-2 py-1">{t.name}</td>
+              <td className="px-2 py-1">{cname(t.college_id)}</td>
+              <td className="px-2 py-1">{t.exam_type}</td>
+              <td className="px-2 py-1">{t.total_marks}</td>
+              <td className="px-2 py-1 whitespace-nowrap">
+                <button className="text-blue-600 hover:underline mr-2" onClick={() => setEdit({ id: t.id, name: t.name, exam_type: t.exam_type, college_id: t.college_id ? String(t.college_id) : '', duration_minutes: String(t.duration_minutes || ''), instructions: t.instructions || '' })}>Edit</button>
+                <button className="text-red-600 hover:underline" onClick={() => remove([t.id])}>Delete</button>
+              </td>
+            </tr>
+          ))}
+          {shown.length === 0 && <tr><td colSpan={6} className="px-2 py-3 text-gray-400">No templates match the filters.</td></tr>}
+        </tbody>
+      </table>
+      {edit && (
+        <div className="mt-3 border border-blue-200 bg-blue-50 rounded-lg p-3 space-y-2">
+          <div className="text-xs font-semibold text-blue-800">Edit template</div>
+          <div className="grid grid-cols-2 gap-2">
+            <div><label className="label text-xs">Name</label><input className="input text-sm" value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value })} /></div>
+            <div><label className="label text-xs">College</label>
+              <select className="input text-sm" value={edit.college_id} onChange={e => setEdit({ ...edit, college_id: e.target.value })}>
+                <option value="">All colleges</option>
+                {colleges.map(c => <option key={c.id} value={String(c.id)}>{c.name}</option>)}
+              </select></div>
+            <div><label className="label text-xs">Exam type</label>
+              <select className="input text-sm" value={edit.exam_type} onChange={e => setEdit({ ...edit, exam_type: e.target.value })}>
+                <option value="mid_semester">Mid Semester</option>
+                <option value="remedial">Remedial</option>
+                <option value="end_semester">End Semester</option>
+              </select></div>
+            <div><label className="label text-xs">Duration (minutes)</label><input className="input text-sm" type="number" value={edit.duration_minutes} onChange={e => setEdit({ ...edit, duration_minutes: e.target.value })} /></div>
+          </div>
+          <div><label className="label text-xs">Instructions</label><input className="input text-sm" value={edit.instructions} onChange={e => setEdit({ ...edit, instructions: e.target.value })} /></div>
+          <div className="flex gap-2"><button className="btn-primary text-sm" onClick={save}>Save changes</button><button className="btn-secondary text-sm" onClick={() => setEdit(null)}>Cancel</button></div>
+        </div>
+      )}
+    </div>
   )
 }

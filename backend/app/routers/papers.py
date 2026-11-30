@@ -1,3 +1,4 @@
+import re
 """
 Paper creation, generation, retrieval, and workflow transitions.
 """
@@ -68,6 +69,22 @@ def _get_paper_or_404(paper_id: int, db: Session) -> models.ExamPaper:
 # List papers
 # ---------------------------------------------------------------------------
 
+def _can_see_question_text(user, paper):
+    """Question text is confidential: only the owning faculty and the system owner may read it."""
+    return user.role == "owner" or (user.role == "faculty" and paper.created_by == user.id)
+
+
+def _redact_paper(paper, user):
+    if _can_see_question_text(user, paper):
+        return paper
+    data = schemas.PaperOut.model_validate(paper).model_dump()
+    for sec in data.get("sections", []):
+        for q in sec.get("questions", []):
+            q["slot_question_text"] = None
+            q["question_text"] = None
+    return data
+
+
 @router.get("", response_model=List[schemas.PaperOut])
 def list_papers(
     status: Optional[str] = None,
@@ -91,7 +108,7 @@ def list_papers(
     if exam_type:
         q = q.filter(models.ExamPaper.exam_type == exam_type)
 
-    return q.order_by(models.ExamPaper.created_at.desc()).all()
+    return [_redact_paper(p, current_user) for p in q.order_by(models.ExamPaper.created_at.desc()).all()]
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +225,7 @@ def get_paper(
 ):
     paper = _get_paper_or_404(paper_id, db)
     _check_paper_access(paper, current_user)
-    return paper
+    return _redact_paper(paper, current_user)
 
 
 @router.get("/{paper_id}/analysis", response_model=schemas.PaperAnalysisOut)
@@ -414,6 +431,8 @@ def export_paper(
     from app.export import export_paper_file
     paper = _get_paper_or_404(paper_id, db)
     _check_paper_access(paper, current_user)
+    if not _can_see_question_text(current_user, paper):
+        raise HTTPException(403, "Question text is confidential: export is available to the paper's faculty only")
 
     # Faculty can download their own paper once submitted; senior roles can always export.
     if paper.status == "draft":
@@ -423,7 +442,11 @@ def export_paper(
         raise HTTPException(400, "Supported formats: pdf, docx, xlsx")
 
     from fastapi.responses import FileResponse
-    filepath = export_paper_file(paper, fmt, db)
+    try:
+        _sum = paper_summary_table(paper_id, db, current_user)
+    except Exception:
+        _sum = None
+    filepath = export_paper_file(paper, fmt, db, summary=_sum)
     media_types = {
         "pdf": "application/pdf",
         "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -445,7 +468,7 @@ async def check_duplicate_questions(
     paper_id: int,
     file: Optional[UploadFile] = File(default=None),
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(require_roles("faculty", "owner")),
 ):
     """
     Two modes:
@@ -704,6 +727,278 @@ def get_paper_template(
 # ---------------------------------------------------------------------------
 # Create paper from template (slot-based, no question bank needed)
 # ---------------------------------------------------------------------------
+
+from fastapi import Form as _Form
+
+
+@router.post("/upload-template")
+async def upload_paper_template(
+    subject_id: int = _Form(...),
+    exam_type: str = _Form(...),
+    title: str = _Form(""),
+    academic_year: str = _Form(""),
+    expected_marks: float = _Form(0),
+    co_plan: str = _Form(""),
+    fix_later: bool = _Form(False),
+    dry_run: bool = False,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_roles("faculty", "owner")),
+):
+    """Faculty's own template (CSV/XLSX): check it against the syllabus, and (unless dry_run) create the draft paper."""
+    from app.template_upload import TemplateError, parse_any, validate_template, targets_from
+
+    if exam_type not in ("mid_semester", "remedial", "end_semester"):
+        raise HTTPException(422, "Choose an exam type")
+    subj = db.query(models.Subject).filter(models.Subject.id == subject_id, models.Subject.is_active == True).first()
+    if not subj:
+        raise HTTPException(404, "Subject not found")
+    if current_user.role == "faculty":
+        if not subj.department or subj.department.college_id != current_user.college_id:
+            raise HTTPException(403, "You can only create papers for subjects of your own college")
+    data = await file.read()
+    if len(data) > 5 * 1024 * 1024:
+        raise HTTPException(413, "The file is larger than 5 MB")
+    try:
+        parsed = parse_any(file.filename, data)
+    except TemplateError as e:
+        raise HTTPException(422, detail={"errors": [str(e)], "warnings": []})
+    except Exception:
+        raise HTTPException(422, detail={"errors": ["The file could not be read. Upload a .csv or .xlsx file."], "warnings": []})
+
+    cos = [c.co_code for c in db.query(models.CourseOutcome).filter(models.CourseOutcome.subject_id == subj.id)]
+    bloom_codes = [b.level_code for b in db.query(models.BloomsLevel).all()]
+    unit_rows = db.query(models.SyllabusUnit).filter(models.SyllabusUnit.subject_id == subj.id).all()
+    units = {u.unit_code: u.weight_percent for u in unit_rows}
+    unit_id = {u.unit_code: u.id for u in unit_rows}
+    res = validate_template(parsed, cos, bloom_codes, units)
+    errors, warnings = res["errors"], res["warnings"]
+    plan_targets = None
+    if co_plan.strip():
+        import json as _json
+        try:
+            plan = {str(k).strip().upper(): float(v) for k, v in _json.loads(co_plan).items() if float(v) > 0}
+        except Exception:
+            raise HTTPException(422, "The CO plan is not valid")
+        known = {c.upper(): c for c in cos}
+        bad = [k for k in plan if k not in known]
+        if not plan:
+            errors.append("Choose the COs this paper covers and give each a weightage.")
+        elif bad:
+            errors.append(f"{', '.join(bad)} is not a Course Outcome of this subject")
+        elif not (68.99 <= sum(plan.values()) <= 75.01):
+            errors.append(f"The CO coverage adds up to {sum(plan.values()):g}% of the syllabus, it must be between 69% and 75%")
+        else:
+            plan = {known[k]: v for k, v in plan.items()}
+            _t = sum(plan.values())
+            plan = {k: round(v / _t * 100, 2) for k, v in plan.items()}
+            plan_targets = plan
+            warnings[:] = [w for w in warnings if not w.startswith("No slot uses ")]
+            used = res["summary"]["co_marks"] if res["summary"] else {}
+            tot = sum(used.values())
+            for x in res["slots"]:
+                if x["co"] and x["co"] not in plan:
+                    errors.append(f"Row {x['row']}: {x['co']} is not one of the COs chosen for this paper ({', '.join(sorted(plan))})")
+            for k, w in sorted(plan.items()):
+                share = round(used.get(k, 0) / tot * 100, 1) if tot else 0
+                if not used.get(k):
+                    warnings.append(f"{k} is planned at {w:g}% but no slot in the file uses it")
+                elif abs(share - w) > 10:
+                    warnings.append(f"{k}: the file gives it {share}% of the marks, you planned {w:g}%")
+    if expected_marks and res["summary"] and abs(res["summary"]["total_marks"] - expected_marks) > 0.01:
+        errors.append(f"You selected a {expected_marks:g}-mark paper, but this file totals {res['summary']['total_marks']:g} marks. Upload the {expected_marks:g}-mark template, or change the marks selection.")
+
+    from app.template_upload import check_questions
+    _FIXABLE = ("is not a Course Outcome of this subject", "is not valid (use", "is not a unit of this subject's syllabus", "is not one of the COs chosen")
+    _blocking = [e for e in errors if not any(k in e for k in _FIXABLE)]
+    _qc = check_questions(res["slots"])
+    warnings.extend(_qc["warnings"])
+    flg = _qc["flags"]
+    try:
+        from app.template_upload import check_units
+        _co_text = {}
+        for _c in db.query(models.CourseOutcome).filter(models.CourseOutcome.subject_id == subj.id).all():
+            _co_text[re.sub(r"\D", "", str(_c.co_code))] = _c.description or ""
+        _ut = {u.unit_code: f"{u.unit_name or ''} {u.description or ''} {_co_text.get(re.sub(r'\D', '', str(u.unit_code)), '')}" for u in unit_rows}
+        _un = {u.unit_code: (u.unit_name or "") for u in unit_rows}
+        _uc = check_units(res["slots"], _ut, _un)
+        warnings.extend(_uc["warnings"])
+        for _k, _v in _uc["flags"].items():
+            flg.setdefault(_k, []).extend(_v)
+    except Exception:
+        pass
+    if dry_run:
+        return {"ok": not errors, "can_fix": bool(errors) and not _blocking, "errors": errors, "warnings": warnings, "summary": res["summary"],
+                "slots": [{"label": x["label"], "marks": x["marks"], "is_or": x["is_or"], "co": x["co"], "bloom": x["bloom"], "text": x["text"], "flags": flg.get(id(x), [])} for x in res["slots"]]}
+    if errors and not (fix_later and not _blocking):
+        raise HTTPException(422, detail={"errors": errors, "warnings": warnings})
+    if errors:
+        warnings.extend("Fix in editor: " + e for e in errors)
+    if not title.strip():
+        raise HTTPException(422, "Enter a paper title")
+
+    flat = res["slots"]
+    total = res["summary"]["total_marks"]
+    co_targets = plan_targets
+    if not co_targets:
+        import re as _re
+        _uw = {}
+        for _code, _w in units.items():
+            _m = _re.search(r"(\d+)", str(_code))
+            if _m:
+                _uw[int(_m.group(1))] = float(_w or 0)
+        _t = {}
+        for _c in cos:
+            _m = _re.search(r"(\d+)", str(_c))
+            if _m and int(_m.group(1)) in _uw:
+                _t[_c] = _uw[int(_m.group(1))]
+        _sum = sum(_t.values())
+        if len(_t) == len(cos) and _sum > 0:
+            co_targets = {k: round(v / _sum * 100, 2) for k, v in _t.items()}
+    from app.template_upload import standard_blooms
+    bl_targets = standard_blooms(exam_type)
+    sections_config = []
+    for si, sec in enumerate(res["sections"]):
+        sl = [f for f in flat if f["sec"] == si]
+        sections_config.append({
+            "name": sec["name"], "label": sec["name"], "instructions": "",
+            "slots": [{"slot_id": f["slot_id"], "label": f["label"], "marks": f["marks"],
+                       "is_or": f["is_or"], "or_group": f["group"]} for f in sl],
+        })
+    # A private, inactive template row keeps the paper's total (including OR slots) consistent with the other papers.
+    config = models.ExamConfiguration(
+        exam_type=exam_type, department_id=subj.department_id, subject_id=subj.id,
+        name=("Uploaded: " + title.strip())[:255], total_marks=total,
+        sections_config=sections_config, co_targets=co_targets, blooms_targets=bl_targets,
+        is_active=False, created_by=current_user.id,
+    )
+    db.add(config)
+    db.flush()
+    gp = {"source": "uploaded_template", "filename": file.filename, "config_id": config.id}
+    if co_targets and bl_targets:
+        gp["targets"] = {"co_targets": co_targets, "blooms_targets": bl_targets}
+    paper = models.ExamPaper(
+        subject_id=subj.id, exam_type=exam_type, configuration_id=config.id,
+        created_by=current_user.id, title=title.strip(), status="draft", version=1,
+        academic_year=academic_year.strip() or None, generation_params=gp,
+    )
+    db.add(paper)
+    db.flush()
+    co_id = {c.co_code: c.id for c in db.query(models.CourseOutcome).filter(models.CourseOutcome.subject_id == subj.id)}
+    bl_id = {b.level_code: b.id for b in db.query(models.BloomsLevel).all()}
+    for si, sec in enumerate(res["sections"]):
+        sl = [f for f in flat if f["sec"] == si]
+        section = models.PaperSection(
+            paper_id=paper.id, section_name=sec["name"], instructions="",
+            marks_allocated=sum(f["marks"] for f in sl if not f["is_or"]), order_num=si + 1,
+        )
+        db.add(section)
+        db.flush()
+        for qi, f in enumerate(sl):
+            db.add(models.PaperQuestion(
+                paper_id=paper.id, section_id=section.id, question_id=None,
+                assigned_marks=f["marks"], question_order=qi + 1,
+                is_optional=f["is_or"], choice_group=f["group"],
+                slot_label=f["label"], slot_id=f["slot_id"],
+                slot_co_id=co_id.get(f["co"]) if f["co"] else None,
+                slot_blooms_id=bl_id.get(f["bloom"]) if f["bloom"] else None,
+                slot_unit_id=unit_id.get(f["unit"]) if f["unit"] else None,
+                slot_question_text=f["text"] or None,
+            ))
+    db.flush()
+    db.refresh(paper)
+    try:
+        analysis_data = _recalculate_paper_analysis(paper, db)
+        _save_analysis(paper, analysis_data, db)
+    except Exception:
+        pass  # non-fatal: the editor recalculates
+    db.add(models.WorkflowHistory(
+        paper_id=paper.id, from_status=None, to_status="draft", actor_id=current_user.id,
+        comments=f"Paper created from uploaded template: {file.filename}",
+    ))
+    db.commit()
+    log_audit(db, current_user.id, "paper_from_uploaded_template", "exam_paper", paper.id,
+              {"title": paper.title, "filename": file.filename, "slots": len(flat)})
+    return {"paper_id": paper.id, "title": paper.title, "total_marks": total, "warnings": warnings}
+
+
+@router.get("/upload-template/cos")
+def template_subject_cos(subject_id: int, db: Session = Depends(get_db),
+                         current_user: models.User = Depends(require_roles("faculty", "owner"))):
+    subj = db.query(models.Subject).filter(models.Subject.id == subject_id, models.Subject.is_active == True).first()
+    if not subj:
+        raise HTTPException(404, "Subject not found")
+    if current_user.role == "faculty" and (not subj.department or subj.department.college_id != current_user.college_id):
+        raise HTTPException(403, "Not your college")
+    rows = db.query(models.CourseOutcome).filter(models.CourseOutcome.subject_id == subj.id).all()
+    return sorted((r.co_code for r in rows), key=lambda c: (len(c), c))
+
+
+@router.get("/{paper_id}/saved-targets")
+def paper_saved_targets(paper_id: int, db: Session = Depends(get_db),
+                        current_user: models.User = Depends(require_roles("faculty", "owner"))):
+    p = db.query(models.ExamPaper).filter(models.ExamPaper.id == paper_id).first()
+    if not p:
+        raise HTTPException(404, "Paper not found")
+    if current_user.role == "faculty" and p.created_by != current_user.id:
+        raise HTTPException(403, "Not your paper")
+    gp = p.generation_params if isinstance(p.generation_params, dict) else {}
+    t = gp.get("targets") or {}
+    return {"source": gp.get("source"), "co_targets": t.get("co_targets") or {}, "blooms_targets": t.get("blooms_targets") or {}}
+
+
+@router.get("/{paper_id}/unit-remarks")
+def paper_unit_remarks(paper_id: int, db: Session = Depends(get_db),
+                       current_user: models.User = Depends(require_roles("faculty", "owner"))):
+    import re as _re
+    from app.template_upload import check_units
+    paper = _get_paper_or_404(paper_id, db)
+    _check_paper_access(paper, current_user)
+    if not _can_see_question_text(current_user, paper):
+        raise HTTPException(403, "Question text is confidential")
+    rows = db.query(models.SyllabusUnit).filter(models.SyllabusUnit.subject_id == paper.subject_id).all()
+    cos = db.query(models.CourseOutcome).filter(models.CourseOutcome.subject_id == paper.subject_id).all()
+    co_text = {_re.sub(r"\D", "", str(c.co_code)): c.description or "" for c in cos}
+    ut = {u.unit_code: f"{u.unit_name or ''} {u.description or ''} {co_text.get(_re.sub(r'\D', '', str(u.unit_code)), '')}" for u in rows}
+    un = {u.unit_code: (u.unit_name or "") for u in rows}
+    slots, keys = [], []
+    for sec in paper.sections:
+        for pq in sec.questions:
+            txt = pq.question_text or ""
+            if not txt.strip():
+                continue
+            slots.append({"label": pq.slot_label or "", "text": txt, "co": pq.co_code or "", "unit": ""})
+            keys.append(("OR " if pq.is_optional else "") + (pq.slot_label or ""))
+    res = check_units(slots, ut, un)
+    out = {}
+    for s, k in zip(slots, keys):
+        f = res["flags"].get(id(s))
+        out[k] = "; ".join(f) if f else "OK"
+    return out
+
+
+@router.get("/upload-template/files")
+def list_template_files(current_user: models.User = Depends(require_roles("faculty", "owner"))):
+    import glob, os
+    d = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "sample_data")
+    return sorted(os.path.basename(p) for p in glob.glob(os.path.join(d, "*MARKS*.csv")))
+
+
+@router.get("/upload-template/files/{name}")
+def download_template_file(name: str, current_user: models.User = Depends(require_roles("faculty", "owner"))):
+    import glob, os
+    from fastapi.responses import FileResponse
+    d = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "sample_data")
+    allowed = {os.path.basename(p): p for p in glob.glob(os.path.join(d, "*MARKS*.csv"))}
+    if name not in allowed:
+        raise HTTPException(404, "Template not found")
+    from fastapi.responses import Response
+    txt = open(allowed[name], encoding="utf-8-sig").read().splitlines()
+    if txt:
+        txt[0] = txt[0].rstrip() + ",QUESTION TEXT (optional)"
+    return Response("\n".join(txt) + "\n", media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
 
 @router.post("/from-template", status_code=201)
 def create_paper_from_template(

@@ -265,7 +265,7 @@ def compute_actual_distribution(
         return {
             k: {
                 "raw_marks": round(m, 2),
-                "percent": round(m / total_marks * 100, 1) if total_marks > 0 else 0,
+                "percent": round(m / total_marks * 100, 2) if total_marks > 0 else 0,
             }
             for k, m in m_map.items()
         }
@@ -384,8 +384,8 @@ def build_summary_table(
         actual_entry = actual["co_distribution"].get(co_code, {"raw_marks": 0.0, "percent": 0.0})
         target_marks = co_target_marks[co_code]
         # Actual % = actual assigned marks * 100 / total_marks
-        actual_pct   = round(actual_entry["raw_marks"] * 100 / total_marks, 1) if total_marks > 0 else 0.0
-        deviation    = round(abs(actual_pct - target_pct), 1)
+        actual_pct   = round(actual_entry["raw_marks"] * 100 / total_marks, 2) if total_marks > 0 else 0.0
+        deviation    = round(abs(actual_pct - target_pct), 2)
 
         # Count ALL slots assigned to this CO (mandatory + OR alts)
         slot_ids = [s.slot_id for s in slots if s.assigned_co == co_code]
@@ -393,7 +393,7 @@ def build_summary_table(
         actual_marks = round(actual_entry["raw_marks"], 2)
         co_table.append({
             "co_code": co_code,
-            "target_pct": round(target_pct, 1),
+            "target_pct": round(target_pct, 2),
             "target_marks": target_marks,
             "actual_marks": actual_marks,
             "actual_pct": actual_pct,
@@ -411,8 +411,8 @@ def build_summary_table(
         actual_entry = actual["blooms_distribution"].get(bl_code, {"raw_marks": 0.0, "percent": 0.0})
         target_marks = bl_target_marks.get(bl_code, 0)
         # Actual % = actual assigned marks * 100 / total_marks
-        actual_pct   = round(actual_entry["raw_marks"] * 100 / total_marks, 1) if total_marks > 0 else 0.0
-        deviation    = round(abs(actual_pct - target_pct), 1)
+        actual_pct   = round(actual_entry["raw_marks"] * 100 / total_marks, 2) if total_marks > 0 else 0.0
+        deviation    = round(abs(actual_pct - target_pct), 2)
 
         slot_ids = [s.slot_id for s in slots if s.assigned_blooms == bl_code]
 
@@ -420,7 +420,7 @@ def build_summary_table(
         if target_pct > 0 or actual_pct > 0:
             blooms_table.append({
                 "level_code": bl_code,
-                "target_pct": round(target_pct, 1),
+                "target_pct": round(target_pct, 2),
                 "target_marks": target_marks,
                 "actual_marks": actual_marks_bl,
                 "actual_pct": actual_pct,

@@ -354,9 +354,11 @@ def list_exam_configs(
     department_id: Optional[int] = None,
     program_type: Optional[str] = None,
     db: Session = Depends(get_db),
-    _=Depends(get_current_user),
+    current_user: models.User = Depends(get_current_user),
 ):
     q = db.query(models.ExamConfiguration).filter(models.ExamConfiguration.is_active == True)
+    if current_user.role != "owner":  # college-only
+        q = q.filter(models.ExamConfiguration.college_id == current_user.college_id)
     if exam_type:
         q = q.filter(models.ExamConfiguration.exam_type == exam_type)
     if department_id:
@@ -368,13 +370,15 @@ def list_exam_configs(
 def get_exam_config(
     config_id: int,
     db: Session = Depends(get_db),
-    _=Depends(get_current_user),
+    current_user: models.User = Depends(get_current_user),
 ):
     config = db.query(models.ExamConfiguration).filter(
         models.ExamConfiguration.id == config_id,
         models.ExamConfiguration.is_active == True,
     ).first()
     if not config:
+        raise HTTPException(404, "Exam configuration not found")
+    if current_user.role != "owner" and config.college_id != current_user.college_id:
         raise HTTPException(404, "Exam configuration not found")
     return config
 
@@ -402,6 +406,182 @@ def create_exam_config(
     db.commit()
     db.refresh(config)
     return config
+
+
+from fastapi import UploadFile as _UF, File as _File, Form as _Form
+
+
+@router.post("/exam-configs/upload")
+async def upload_exam_config(
+    college_id: str = _Form(""),
+    exam_type: str = _Form(...),
+    name: str = _Form(""),
+    duration_minutes: int = _Form(180),
+    instructions: str = _Form(""),
+    blooms: str = _Form(""),
+    dry_run: bool = False,
+    file: _UF = _File(...),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_owner),
+):
+    """Owner uploads a college's mark-scheme CSV. dry_run only checks; otherwise saves the template."""
+    import json as _json
+    from app.csv_exam_parser import parse_exam_csv, build_sections_config
+    errors, warnings = [], []
+
+    if exam_type not in ("mid_semester", "remedial", "end_semester"):
+        errors.append("Choose an exam type")
+
+    college = None
+    cid = None
+    if college_id.strip():
+        try:
+            cid = int(college_id)
+        except ValueError:
+            cid = None
+        college = db.query(models.College).filter(models.College.id == cid, models.College.is_active == True).first() if cid else None
+        if not college:
+            errors.append("College not found")
+
+    from app.template_upload import standard_blooms
+    bl = standard_blooms(exam_type)
+
+    data = await file.read()
+    if len(data) > 2 * 1024 * 1024:
+        raise HTTPException(413, "The file is larger than 2 MB")
+    sections, parsed_total = [], 0.0
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1")
+    try:
+        parsed = parse_exam_csv(text)
+        sections = build_sections_config(parsed)
+        parsed_total = float(parsed.get("total_marks") or 0)
+    except Exception as e:
+        errors.append(f"The CSV could not be read as a mark-scheme: {e}")
+
+    slots = [s for sec in sections for s in (sec.get("slots") or [])]
+    if not slots and not any("could not be read" in e for e in errors):
+        errors.append("No question slots were found in the file")
+    total = round(sum(float(s.get("marks") or 0) for s in slots), 2)
+    if slots and any(float(s.get("marks") or 0) <= 0 for s in slots):
+        errors.append("Some slots have no marks")
+    if parsed_total and slots and abs(parsed_total - total) > 0.01:
+        warnings.append(f"The file's TOTAL row says {parsed_total:g} but its slots add up to {total:g}")
+
+    if not dry_run and not errors:
+        if not name.strip():
+            errors.append("Enter a template name")
+        else:
+            dup = db.query(models.ExamConfiguration).filter(
+                models.ExamConfiguration.name == name.strip(),
+                models.ExamConfiguration.college_id == cid,
+                models.ExamConfiguration.is_active == True,
+            ).first()
+            if dup:
+                errors.append("A template with this name already exists for this college")
+
+    summary = {
+        "total_marks": total,
+        "slots": len(slots),
+        "sections": [{
+            "name": sec.get("name"),
+            "main_slots": len([s for s in (sec.get("slots") or []) if not s.get("is_or")]),
+            "or_slots": len([s for s in (sec.get("slots") or []) if s.get("is_or")]),
+            "marks": round(sum(float(s.get("marks") or 0) for s in (sec.get("slots") or [])), 2),
+        } for sec in sections],
+    }
+    if dry_run or errors:
+        if not dry_run:
+            raise HTTPException(422, detail={"errors": errors, "warnings": warnings})
+        return {"ok": not errors, "errors": errors, "warnings": warnings, "summary": summary}
+
+    cfg = models.ExamConfiguration(
+        exam_type=exam_type, name=name.strip(), total_marks=total,
+        duration_minutes=duration_minutes, instructions=instructions.strip() or None,
+        sections_config=sections, co_targets=None, blooms_targets=bl,
+        college_id=cid, is_active=True, created_by=current_user.id,
+    )
+    db.add(cfg)
+    db.commit()
+    db.refresh(cfg)
+    return {"ok": True, "id": cfg.id, "errors": [], "warnings": warnings, "summary": summary}
+
+
+from typing import Optional as _Opt, List as _List
+from pydantic import BaseModel as _BM
+
+
+class _TemplateUpdate(_BM):
+    name: _Opt[str] = None
+    exam_type: _Opt[str] = None
+    college_id: _Opt[int] = None
+    all_colleges: bool = False
+    duration_minutes: _Opt[int] = None
+    instructions: _Opt[str] = None
+
+
+class _BulkIds(_BM):
+    ids: _List[int]
+
+
+@router.post("/exam-configs/bulk-delete")
+def bulk_delete_exam_configs(body: _BulkIds, db: Session = Depends(get_db),
+                             current_user: models.User = Depends(get_owner)):
+    rows = db.query(models.ExamConfiguration).filter(models.ExamConfiguration.id.in_(body.ids),
+                                                     models.ExamConfiguration.is_active == True).all()
+    for r in rows:
+        r.is_active = False   # papers made from it keep working
+    db.commit()
+    return {"ok": True, "deleted": len(rows)}
+
+
+@router.patch("/exam-configs/{config_id}")
+def update_exam_config_details(config_id: int, body: _TemplateUpdate, db: Session = Depends(get_db),
+                               current_user: models.User = Depends(get_owner)):
+    cfg = db.query(models.ExamConfiguration).filter(models.ExamConfiguration.id == config_id,
+                                                    models.ExamConfiguration.is_active == True).first()
+    if not cfg:
+        raise HTTPException(404, "Template not found")
+    if body.exam_type is not None:
+        if body.exam_type not in ("mid_semester", "remedial", "end_semester"):
+            raise HTTPException(422, "Choose a valid exam type")
+        cfg.exam_type = body.exam_type
+    new_college = cfg.college_id
+    if body.all_colleges:
+        new_college = None
+    elif body.college_id is not None:
+        if not db.query(models.College).filter(models.College.id == body.college_id, models.College.is_active == True).first():
+            raise HTTPException(404, "College not found")
+        new_college = body.college_id
+    new_name = body.name.strip() if body.name is not None else cfg.name
+    if not new_name:
+        raise HTTPException(422, "Enter a template name")
+    dup = db.query(models.ExamConfiguration).filter(
+        models.ExamConfiguration.name == new_name, models.ExamConfiguration.college_id == new_college,
+        models.ExamConfiguration.is_active == True, models.ExamConfiguration.id != cfg.id).first()
+    if dup:
+        raise HTTPException(409, "A template with this name already exists for this college")
+    cfg.name, cfg.college_id = new_name, new_college
+    if body.duration_minutes is not None:
+        cfg.duration_minutes = body.duration_minutes
+    if body.instructions is not None:
+        cfg.instructions = body.instructions.strip() or None
+    db.commit()
+    return {"ok": True, "id": cfg.id}
+
+
+@router.delete("/exam-configs/{config_id}")
+def delete_exam_config_one(config_id: int, db: Session = Depends(get_db),
+                           current_user: models.User = Depends(get_owner)):
+    cfg = db.query(models.ExamConfiguration).filter(models.ExamConfiguration.id == config_id,
+                                                    models.ExamConfiguration.is_active == True).first()
+    if not cfg:
+        raise HTTPException(404, "Template not found")
+    cfg.is_active = False
+    db.commit()
+    return {"ok": True}
 
 
 @router.patch("/exam-configs/{config_id}/targets", response_model=schemas.ExamConfigOut)

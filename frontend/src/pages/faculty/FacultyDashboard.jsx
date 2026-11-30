@@ -28,6 +28,37 @@ import {
 // Guarantees sum(result.values()) === Math.round(totalMarks).
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { unitRemarksApi, savedTargetsApi, templateUploadApi, templateFilesApi, templateCosApi } from '../../api/endpoints'
+import { useEffect as _useEffect } from 'react'
+
+const BL_ORDER = ['R', 'U', 'Ap', 'An', 'E', 'C']
+const BL_NAME = { R: 'Remember', U: 'Understand', Ap: 'Apply', An: 'Analyze', E: 'Evaluate', C: 'Create' }
+const BL_VERBS = {
+  R: 'define identify list state recall recognize recognise name mention label enumerate select match',
+  U: 'explain describe summarize summarise discuss classify interpret outline paraphrase elaborate illustrate infer restate translate exemplify',
+  Ap: 'apply demonstrate execute implement use solve calculate compute determine trace simulate perform operate',
+  An: 'analyze analyse compare contrast differentiate examine investigate categorize categorise distinguish derive deconstruct',
+  E: 'evaluate justify critique assess defend validate judge argue recommend criticize criticise appraise',
+  C: 'create design develop construct formulate generate devise compose plan build propose invent synthesize synthesise produce',
+}
+const BL_LOOKUP = {}
+Object.entries(BL_VERBS).forEach(([lv, ws]) => ws.split(' ').forEach(w => { BL_LOOKUP[w] = lv }))
+
+function bloomRemark(text, code) {
+  if (!code) return { kind: 'none', msg: 'No Bloom level set' }
+  const stem = String(text || '').split(/\(a\)/i)[0].toLowerCase()
+  const found = {}
+  ;(stem.match(/[a-z]+/g) || []).forEach(w => {
+    const c = [w, w.endsWith('s') ? w.slice(0, -1) : w, w.endsWith('es') ? w.slice(0, -2) : w].find(x => BL_LOOKUP[x])
+    if (c && !found[BL_LOOKUP[c]]) found[BL_LOOKUP[c]] = c
+  })
+  const lvls = Object.keys(found)
+  if (!lvls.length) return { kind: 'none', msg: 'No clear verb, not checked' }
+  const top = lvls.sort((a, b) => BL_ORDER.indexOf(b) - BL_ORDER.indexOf(a))[0]
+  if (top === code) return { kind: 'ok', msg: `Matches ${code} (verb: ${found[top]})` }
+  return { kind: 'warn', msg: `Looks like ${BL_NAME[top]} (verb: ${found[top]}), marked ${BL_NAME[code] || code}` }
+}
+
 function largestRemainder(targetsPct, totalMarks) {
   const total = Math.round(totalMarks)
   const keys = Object.keys(targetsPct)
@@ -122,7 +153,7 @@ function SummaryTable({ summaryData, totalMarks }) {
                       {row.co_code}
                     </span>
                   </td>
-                  <td className="table-cell py-2 text-right font-mono text-gray-600">{row.target_pct}%</td>
+                  <td className="table-cell py-2 text-right font-mono text-gray-600">{Number(row.target_pct ?? 0).toFixed(2)}%</td>
                   <td className="table-cell py-2 text-right font-mono text-indigo-700 font-semibold">
                     {row.target_marks ?? '—'}m
                   </td>
@@ -131,11 +162,11 @@ function SummaryTable({ summaryData, totalMarks }) {
                   </td>
                   <td className="table-cell py-2 text-right font-mono font-bold"
                     style={{ color: row.status === 'ok' ? '#166534' : '#92400e' }}>
-                    {row.actual_pct}%
+                    {Number(row.actual_pct ?? 0).toFixed(2)}%
                   </td>
                   <td className="table-cell py-2 text-right font-mono">
                     <span className={`${row.deviation > 1 ? 'text-amber-700 font-bold' : 'text-green-700'}`}>
-                      ±{row.deviation}%
+                      ±{Number(row.deviation ?? 0).toFixed(2)}%
                     </span>
                   </td>
                   <td className="table-cell py-2 text-center">
@@ -197,7 +228,7 @@ function SummaryTable({ summaryData, totalMarks }) {
                     >{row.level_code}</span>
                   </td>
                   <td className="table-cell py-2 text-gray-700">{BLOOMS_NAMES[row.level_code] || row.level_code}</td>
-                  <td className="table-cell py-2 text-right font-mono text-gray-600">{row.target_pct}%</td>
+                  <td className="table-cell py-2 text-right font-mono text-gray-600">{Number(row.target_pct ?? 0).toFixed(2)}%</td>
                   <td className="table-cell py-2 text-right font-mono text-indigo-700 font-semibold">
                     {row.target_marks ?? '—'}m
                   </td>
@@ -206,11 +237,11 @@ function SummaryTable({ summaryData, totalMarks }) {
                   </td>
                   <td className="table-cell py-2 text-right font-mono font-bold"
                     style={{ color: row.status === 'ok' ? '#166534' : '#92400e' }}>
-                    {row.actual_pct}%
+                    {Number(row.actual_pct ?? 0).toFixed(2)}%
                   </td>
                   <td className="table-cell py-2 text-right font-mono">
                     <span className={`${row.deviation > 1 ? 'text-amber-700 font-bold' : 'text-green-700'}`}>
-                      ±{row.deviation}%
+                      ±{Number(row.deviation ?? 0).toFixed(2)}%
                     </span>
                   </td>
                   <td className="table-cell py-2 text-center">
@@ -1210,7 +1241,7 @@ function PaperEditor({ paperId, onClose }) {
   const qc = useQueryClient()
 
   // ── State ──────────────────────────────────────────────────────────────────
-  const [activeStep, setActiveStep] = useState('targets')  // 'targets' | 'preview' | 'slots'
+  const [activeStep, setActiveStep] = useState(() => (typeof window !== 'undefined' && window.__openSlotsFor && String(window.__openSlotsFor) === String(paperId)) ? 'slots' : 'targets')  // 'targets' | 'preview' | 'slots'
   const [coTargets, setCoTargets] = useState({})
   const [bloomsTargets, setBloomsTargets] = useState({
     R: 15, U: 20, Ap: 30, An: 20, E: 10, C: 5,
@@ -1352,6 +1383,33 @@ function PaperEditor({ paperId, onClose }) {
     }
   }, [cos, configTemplate, syllabusUnits])
 
+  // Uploaded-template papers: use the CO plan saved at upload time (overrides unit-based / equal defaults)
+  const { data: savedTargets } = useQuery({
+    queryKey: ['paper-saved-targets', paperId],
+    queryFn: () => savedTargetsApi.get(paperId).then(r => r.data).catch(() => null),
+    enabled: !!paperId,
+    retry: false,
+    staleTime: 0,
+  })
+  useEffect(() => {
+    if (!savedTargets || savedTargets.source !== 'uploaded_template' || cos.length === 0) return
+    const saved = savedTargets.co_targets || {}
+    const t = {}
+    cos.forEach(co => { t[co.co_code] = Math.round((Number(saved[co.co_code]) || 0) * 100) / 100 })
+    const sum = Object.values(t).reduce((a, v) => a + v, 0)
+    if (sum <= 0) return
+    const top = Object.keys(t).sort((a, b) => t[b] - t[a])[0]
+    t[top] = Math.round((t[top] + 100 - sum) * 100) / 100
+    setCoTargets(t)
+  }, [savedTargets, cos, configTemplate, syllabusUnits])
+
+  const { data: unitRemarks = {} } = useQuery({
+    queryKey: ['paper-unit-remarks', paperId, dupResult ? dupResult.total_rows : 0],
+    queryFn: () => unitRemarksApi.get(paperId).then(r => r.data).catch(() => ({})),
+    enabled: !!paperId && !!dupResult,
+    retry: false,
+    staleTime: 0,
+  })
   const { data: existingAnalysis = null } = useQuery({
     queryKey: ['paper-analysis', paperId],
     queryFn: () => papersApi.analysis(paperId).then(r => r.data).catch(() => null),
@@ -1870,6 +1928,8 @@ function PaperEditor({ paperId, onClose }) {
                             <th className="table-header py-1.5 text-center w-8">CO</th>
                             <th className="table-header py-1.5 text-center w-10">Bloom's</th>
                             <th className="table-header py-1.5 text-center w-14">Match</th>
+                            <th className="table-header py-1.5">Bloom's Remark</th>
+                            <th className="table-header py-1.5">Unit Remark</th>
                             <th className="table-header py-1.5">Closest Existing Question</th>
                           </tr>
                         </thead>
@@ -1907,6 +1967,20 @@ function PaperEditor({ paperId, onClose }) {
                                   {best
                                     ? <span className={`font-bold text-[11px] px-1.5 py-0.5 rounded-full ${simPct>=95?'bg-red-100 text-red-700':simPct>=85?'bg-orange-100 text-orange-700':'bg-amber-100 text-amber-700'}`}>{simPct}%</span>
                                     : <CheckCircle2 size={12} className="text-green-400 mx-auto" />}
+                                </td>
+                                <td className="table-cell py-1 max-w-[190px]">
+                                  {(() => {
+                                    const r = bloomRemark(row.question_text, row.blooms_code)
+                                    const cls = r.kind === 'ok' ? 'text-green-700' : r.kind === 'warn' ? 'text-amber-700 font-medium' : 'text-gray-400'
+                                    return <span className={`text-[11px] leading-snug ${cls}`}>{r.kind === 'ok' ? '✓ ' : r.kind === 'warn' ? '⚠ ' : ''}{r.msg}</span>
+                                  })()}
+                                </td>
+                                <td className="table-cell py-1 max-w-[190px]">
+                                  {(() => {
+                                    const r = unitRemarks[(row.is_optional ? 'OR ' : '') + row.slot_label]
+                                    if (!r) return <span className="text-gray-300">—</span>
+                                    return <span className={`text-[11px] leading-snug ${r === 'OK' ? 'text-green-700' : 'text-amber-700 font-medium'}`}>{r === 'OK' ? '✓ In its unit' : '⚠ ' + r}</span>
+                                  })()}
                                 </td>
                                 <td className="table-cell py-1 max-w-xs text-gray-500">
                                   {best ? (
@@ -2011,7 +2085,305 @@ function PaperEditor({ paperId, onClose }) {
 // Create Paper from Template Form
 // ─────────────────────────────────────────────────────────────────────────────
 
-function CreateFromTemplateForm({ subjects, examConfigs, onCreated, onSubjectCreated }) {
+const SAMPLE_TEMPLATE_CSV = [
+  "Slot,Type,Marks,CO,Bloom's,Question Text",
+  'Question 1,,4m,,,',
+  'Q1 (a),Mandatory,2,CO1,U,',
+  'Q1 (b),Mandatory,2,CO2,Ap,',
+  'Question 2,,6m,,,',
+  'Q2 (a),Mandatory,3,CO1,An,',
+  'Q2 (a),OR Alt,3,CO1,An,',
+  'Q2 (b),Mandatory,3,CO2,E,',
+  'Q2 (b),OR Alt,3,CO2,E,',
+].join('\n')
+
+const MARK_OPTIONS = { mid_semester: ['80'], remedial: ['80'], end_semester: ['86', '88', '102'] }
+
+function DistLineChart({ title, data, order }) {
+  const keys = order && order.length ? order : Object.keys(data || {})
+  const vals = keys.map(k => (data && data[k]) || 0)
+  const tot = vals.reduce((a, b) => a + b, 0)
+  if (!tot) return null
+  const pct = vals.map(v => (v / tot) * 100)
+  const W = 300, H = 130, L = 30, R = 10, T = 14, B = 24
+  const max = Math.max(10, Math.ceil(Math.max(...pct) / 10) * 10)
+  const x = i => L + (keys.length === 1 ? 0 : (i * (W - L - R)) / (keys.length - 1))
+  const y = p => T + (H - T - B) * (1 - p / max)
+  const pts = pct.map((p, i) => `${x(i)},${y(p)}`).join(' ')
+  return (
+    <div className="border border-gray-200 rounded-lg px-3 py-2">
+      <div className="text-xs font-semibold text-gray-700 mb-1">{title}</div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={title}>
+        {[0, max / 2, max].map((g, i) => (
+          <g key={i}>
+            <line x1={L} x2={W - R} y1={y(g)} y2={y(g)} stroke="#e5e7eb" strokeWidth="1" />
+            <text x={L - 4} y={y(g) + 3} fontSize="8" textAnchor="end" fill="#6b7280">{g}%</text>
+          </g>
+        ))}
+        <polyline points={pts} fill="none" stroke="#2563eb" strokeWidth="2" />
+        {pct.map((p, i) => (
+          <g key={i}>
+            <circle cx={x(i)} cy={y(p)} r="3" fill="#2563eb" />
+            <text x={x(i)} y={y(p) - 6} fontSize="8" textAnchor="middle" fill="#1f2937">{Math.round(p)}%</text>
+            <text x={x(i)} y={H - 8} fontSize="9" textAnchor="middle" fill="#374151">{keys[i]}</text>
+          </g>
+        ))}
+      </svg>
+    </div>
+  )
+}
+
+function UploadTemplateCard({ subjects = [], onCreated }) {
+  const fileRef = useRef(null)
+  const yr = new Date().getFullYear()
+  const [f, setF] = useState({ subject_id: '', exam_type: 'end_semester', marks: '', title: '', academic_year: `${yr}-${yr + 1}` })
+  const [file, setFile] = useState(null)
+  const [report, setReport] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [tplFiles, setTplFiles] = useState([])
+  const [subjCos, setSubjCos] = useState([])
+  const [plan, setPlan] = useState({})
+  _useEffect(() => {
+    setPlan({}); setSubjCos([])
+    if (f.subject_id) templateCosApi.list(f.subject_id).then(r => setSubjCos(r.data || [])).catch(() => {})
+  }, [f.subject_id])
+  const needPlan = f.exam_type !== 'end_semester'
+  const planTotal = Object.values(plan).reduce((acc, v) => acc + (parseFloat(v) || 0), 0)
+  const planOk = planTotal >= 68.995 && planTotal <= 75.005
+  const splitEqually = () => {
+    const keys = Object.keys(plan)
+    if (!keys.length) return
+    const each = Math.floor((72 / keys.length) * 100) / 100
+    const n = {}
+    keys.forEach((k, i) => { n[k] = String(i === keys.length - 1 ? Math.round((72 - each * (keys.length - 1)) * 100) / 100 : each) })
+    setPlan(n); setReport(null)
+  }
+  _useEffect(() => { templateFilesApi.list().then(r => setTplFiles(r.data || [])).catch(() => {}) }, [])
+  const shownTpl = tplFiles.filter(n => f.marks && n.includes('_' + f.marks + '_MARKS'))
+  const getTpl = async (name) => {
+    try {
+      const r = await templateFilesApi.download(name)
+      const url = URL.createObjectURL(r.data)
+      const a = document.createElement('a')
+      a.href = url; a.download = name
+      document.body.appendChild(a); a.click(); a.remove()
+      URL.revokeObjectURL(url)
+    } catch (e) { toast.error('Could not download ' + name) }
+  }
+
+  const setField = (patch) => { setF(p => ({ ...p, ...patch })); setReport(null) }
+
+  const run = async (dry) => {
+    if (!f.subject_id || !file || !f.marks) { toast.error('Choose a subject, exam type, total marks and a file first'); return }
+    if (needPlan && !planOk) { toast.error('The CO coverage must total 69% to 75%'); return }
+    if (!dry && !f.title.trim()) { toast.error('Enter a paper title'); return }
+    const fd = new FormData()
+    fd.append('subject_id', f.subject_id)
+    fd.append('exam_type', f.exam_type)
+    fd.append('title', f.title)
+    fd.append('academic_year', f.academic_year)
+    fd.append('expected_marks', f.marks)
+    fd.append('fix_later', (!dry && report?.can_fix) ? 'true' : 'false')
+    if (needPlan) fd.append('co_plan', JSON.stringify(Object.fromEntries(Object.entries(plan).filter(([, v]) => parseFloat(v) > 0))))
+    fd.append('file', file)
+    setBusy(true)
+    try {
+      const r = await templateUploadApi.upload(fd, dry)
+      if (dry) setReport(r.data)
+      else { toast.success('Paper created. Check the slots, edit if needed, then submit.'); window.__openSlotsFor = r.data.paper_id; onCreated(r.data.paper_id) }
+    } catch (e) {
+      const d = e.response?.data?.detail
+      if (d && typeof d === 'object' && d.errors) setReport({ ok: false, errors: d.errors, warnings: d.warnings || [], summary: null })
+      else toast.error(typeof d === 'string' ? d : 'Upload failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const downloadSample = () => {
+    const blob = new Blob(['\uFEFF' + SAMPLE_TEMPLATE_CSV], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'paper_template_sample.csv'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+  }
+
+  return (
+    <div className="card max-w-2xl">
+      <h3 className="font-semibold mb-1 flex items-center gap-2"><Upload size={16} /> Upload Your Own Template</h3>
+      <p className="text-xs text-gray-500 mb-3">
+        Upload your mark-scheme file (CSV or Excel) with the CO and BLOOM'S columns filled in. The sample_data layout (Que, Mark, ... CO, BLOOM'S) and the Slot layout both work.
+        It is checked against this subject's COs and units from the syllabus PDF before the paper is created.
+        Afterwards you can edit everything in the editor and submit it to the Exam Cell.
+      </p>
+      <div className="grid grid-cols-2 gap-3">
+        <div>
+          <label className="label">Subject *</label>
+          <select className="input" value={f.subject_id} onChange={e => setField({ subject_id: e.target.value })}>
+            <option value="">Select subject…</option>
+            {subjects.map(s => <option key={s.id} value={s.id}>{s.subject_code} — {s.subject_name}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="label">Exam Type *</label>
+          <select className="input" value={f.exam_type} onChange={e => setField({ exam_type: e.target.value, marks: (MARK_OPTIONS[e.target.value] || []).length === 1 ? MARK_OPTIONS[e.target.value][0] : '' })}>
+            <option value="mid_semester">Mid Semester</option>
+            <option value="remedial">Remedial</option>
+            <option value="end_semester">End Semester</option>
+          </select>
+        </div>
+        <div>
+          <label className="label">Total Marks *</label>
+          <select className="input" value={f.marks} onChange={e => setField({ marks: e.target.value })}>
+            <option value="">Select marks…</option>
+            {(MARK_OPTIONS[f.exam_type] || []).map(m => <option key={m} value={m}>{m} marks</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="label">Paper Title *</label>
+          <input className="input" value={f.title} onChange={e => setField({ title: e.target.value })} />
+        </div>
+        <div>
+          <label className="label">Academic Year</label>
+          <input className="input" value={f.academic_year} onChange={e => setField({ academic_year: e.target.value })} />
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 mt-3">
+        <input ref={fileRef} type="file" accept=".csv,.xlsx" className="hidden"
+          onChange={e => { setFile(e.target.files?.[0] || null); setReport(null) }} />
+        <button type="button" className="btn-secondary text-sm flex items-center gap-1.5" onClick={() => fileRef.current?.click()}>
+          <Upload size={13} /> {file ? 'Choose a different file' : 'Choose file'}
+        </button>
+        {file && <span className="text-xs text-gray-700">{file.name}</span>}
+        <button type="button" className="text-xs text-blue-600 hover:underline flex items-center gap-1 ml-auto" onClick={downloadSample}>
+          <Download size={12} /> Download sample file
+        </button>
+      </div>
+
+      {needPlan && subjCos.length > 0 && (
+        <div className="mt-3 border border-gray-200 rounded-lg px-3 py-2">
+          <div className="text-xs font-semibold text-gray-700 mb-1">Which COs does this paper cover, and what % of the syllabus does each carry? (total must be 69% to 75%)</div>
+          <div className="flex flex-wrap gap-3">
+            {subjCos.map(co => (
+              <label key={co} className="text-xs flex items-center gap-1">
+                <input type="checkbox" checked={co in plan}
+                  onChange={e => { setPlan(p => { const n = { ...p }; if (e.target.checked) n[co] = ''; else delete n[co]; return n }); setReport(null) }} />
+                {co}
+                {co in plan && (
+                  <input className="input w-16 text-xs py-0.5" type="number" min="0" max="100" placeholder="%" value={plan[co]}
+                    onChange={e => { setPlan(p => ({ ...p, [co]: e.target.value })); setReport(null) }} />
+                )}
+              </label>
+            ))}
+          </div>
+          <div className="flex items-center gap-3 mt-1">
+            <span className={`text-xs ${planOk ? 'text-green-700' : 'text-amber-700'}`}>Total: {Math.round(planTotal * 100) / 100}%</span>
+            <button type="button" className="text-xs text-blue-600 hover:underline" onClick={splitEqually}>Split equally</button>
+          </div>
+        </div>
+      )}
+
+      {shownTpl.length > 0 && (
+        <div className="mt-3 border border-gray-200 rounded-lg px-3 py-2">
+          <div className="text-xs font-semibold text-gray-700 mb-1">Template for the selected marks (download, fill CO and BLOOM'S, then upload)</div>
+          <div className="space-y-1">
+            {shownTpl.map(n => (
+              <button key={n} type="button" className="text-xs text-blue-600 hover:underline flex items-center gap-1" onClick={() => getTpl(n)}>
+                <Download size={12} /> {n}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="flex gap-2 mt-3">
+        <button className="btn-secondary text-sm" disabled={busy || !file || !f.subject_id || !f.marks || (needPlan && !planOk)} onClick={() => run(true)}>
+          {busy ? 'Working…' : 'Check file'}
+        </button>
+        <button className="btn-primary text-sm" disabled={busy || !(report?.ok || report?.can_fix)} onClick={() => run(false)}>
+          Edit this paper
+        </button>
+      </div>
+
+      {report && (
+        <div className="mt-3 space-y-2">
+          {report.errors?.length > 0 && (
+            <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2 space-y-0.5">
+              <div className="font-semibold flex items-center gap-1"><AlertCircle size={12} /> {report.can_fix ? 'Wrong values found. You can still click Edit this paper and fix them in the editor (wrong CO / Bloom\'s / unit are left blank)' : 'Fix these before creating the paper'}</div>
+              {report.errors.map((e, i) => <div key={i}>• {e}</div>)}
+            </div>
+          )}
+          {report.warnings?.length > 0 && (
+            <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 space-y-0.5">
+              <div className="font-semibold">Please look at these (you can still continue)</div>
+              {report.warnings.map((w, i) => <div key={i}>• {w}</div>)}
+            </div>
+          )}
+          {report.slots?.length > 0 && (
+            <div className="border border-gray-200 rounded-lg overflow-x-auto">
+              <div className="text-xs font-semibold text-gray-700 px-3 py-2">Slot preview ({report.slots.length} slots)</div>
+              <table className="w-full text-xs">
+                <thead><tr className="bg-gray-50 text-left">
+                  <th className="px-2 py-1">Slot</th><th className="px-2 py-1">Marks</th><th className="px-2 py-1">CO</th>
+                  <th className="px-2 py-1">Bloom's</th><th className="px-2 py-1">Question text</th><th className="px-2 py-1">Check</th>
+                </tr></thead>
+                <tbody>
+                  {report.slots.map((s, i) => (
+                    <tr key={i} className="border-t border-gray-100">
+                      <td className="px-2 py-1 whitespace-nowrap">{s.label}{s.is_or ? ' (OR)' : ''}</td>
+                      <td className="px-2 py-1">{s.marks}</td>
+                      <td className="px-2 py-1">{s.co || '—'}</td>
+                      <td className="px-2 py-1">{s.bloom || '—'}</td>
+                      <td className="px-2 py-1">{s.text || '—'}</td>
+                      <td className="px-2 py-1 text-xs">
+                        {(s.flags || []).length > 0
+                          ? s.flags.map((x, k) => <div key={k} className="text-amber-700">{x}</div>)
+                          : (s.text ? <span className="text-green-700">OK</span> : '—')}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          {report.summary && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              <DistLineChart title="Bloom's levels (% of marks)" data={report.summary.bloom_marks} order={['R', 'U', 'Ap', 'An', 'E', 'C']} />
+              <DistLineChart title="Course Outcomes (% of marks)" data={report.summary.co_marks} order={Object.keys(report.summary.co_marks || {}).sort()} />
+            </div>
+          )}
+          {report.ok && report.summary && (
+            <div className="text-xs text-green-800 bg-green-50 border border-green-200 rounded-lg px-3 py-2 flex items-start gap-1.5">
+              <CheckCircle2 size={13} className="shrink-0 mt-0.5" />
+              <div>
+                The file is fine: {report.summary.slots} slots in {report.summary.sections} sections,
+                {' '}{report.summary.total_marks}m in total ({report.summary.mandatory_marks}m answered by a student).
+                CO marks: {Object.entries(report.summary.co_marks || {}).map(([k, v]) => `${k} ${v}m`).join(', ') || '—'}.
+                Click Edit this paper to continue.
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function CreateFromTemplateForm(props) {
+  return (
+    <div className="space-y-6">
+      <CreateFromTemplateFormBase {...props} />
+      <UploadTemplateCard subjects={props.subjects} onCreated={props.onCreated} />
+    </div>
+  )
+}
+
+function CreateFromTemplateFormBase({ subjects, examConfigs, onCreated, onSubjectCreated }) {
   const qc = useQueryClient()
   const myDeptId = getDepartmentId()
 

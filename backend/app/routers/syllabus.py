@@ -20,6 +20,23 @@ async def parse(file: UploadFile = File(...), current_user=Depends(require_roles
     data = await file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise HTTPException(413, "The PDF is larger than 10 MB")
+    try:  # keep the last PDF so the reader can be tested on the server
+        import os as _os
+        _d = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))), "uploads")
+        _os.makedirs(_d, exist_ok=True)
+        import re as _re, time as _t
+        _stem = _re.sub(r"[^A-Za-z0-9_-]+", "_", _os.path.splitext(file.filename or "syllabus")[0])[:60] or "syllabus"
+        _sd = _os.path.join(_d, "syllabus")
+        _os.makedirs(_sd, exist_ok=True)
+        open(_os.path.join(_sd, f"{_t.strftime('%Y%m%d_%H%M%S')}_{_stem}.pdf"), "wb").write(data)
+        import re as _re, time as _t
+        _stem = _re.sub(r"[^A-Za-z0-9_-]+", "_", _os.path.splitext(file.filename or "syllabus")[0])[:60] or "syllabus"
+        _sd = _os.path.join(_d, "syllabus")
+        _os.makedirs(_sd, exist_ok=True)
+        open(_os.path.join(_sd, f"{_t.strftime('%Y%m%d_%H%M%S')}_{_stem}.pdf"), "wb").write(data)
+        open(_os.path.join(_d, "last_syllabus.pdf"), "wb").write(data)
+    except Exception:
+        pass
     try:
         return parse_syllabus(data)
     except SyllabusError as e:

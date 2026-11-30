@@ -43,6 +43,7 @@ export default function SyllabusUploadPanel({ onClose, onSaved, departmentId, su
           unit_code: u.unit_code.trim(),
           unit_name: u.unit_name.trim(),
           weight_percent: Number(u.weight_percent) || 0,
+          description: u.description || null,
         })),
         cos: (d.cos || [])
           .filter((c) => c.co_code.trim() && c.description.trim())

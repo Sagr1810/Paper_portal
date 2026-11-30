@@ -195,6 +195,7 @@ class ExamConfiguration(TimestampMixin, Base):
     blooms_targets = Column(JSON, nullable=True)   # default Bloom's distribution targets
     is_active = Column(Boolean, default=True)
     created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    college_id = Column(Integer, ForeignKey("colleges.id"), nullable=True)  # template owner; null = all colleges
 
     papers = relationship("ExamPaper", back_populates="configuration")
 

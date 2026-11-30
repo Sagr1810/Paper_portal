@@ -138,11 +138,13 @@ def _find_unit_rows(pdf):
                     continue
                 body = (row[body_i] or "").strip()
                 name = _clean(body.split("\n")[0]) if body else f"Unit {n}"
+                topics = _clean(" ".join(body.split("\n")[1:])) if body else ""
                 units.setdefault(n, {
                     "unit_code": f"U{n}",
                     "unit_name": name[:255],
                     "weight_percent": pct,
                     "teaching_hours": _num(row[hrs_i]) if hrs_i is not None else None,
+                    "description": topics[:4000] or None,
                 })
             if sum(u["weight_percent"] for u in units.values()) >= 99.5:
                 done = True
@@ -199,6 +201,37 @@ def _find_cos(pdf):
     return [cos[k] for k in sorted(cos)]
 
 
+_UNIT_HEAD = re.compile(r"^\s*(?:unit|module)\s*[-:.]?\s*(\d{1,2}|[ivx]{1,4})\b\s*[:.\-–)]?\s*(.*)$", re.I)
+
+
+def _fill_topics(pdf, units):
+    """Fallback: topics written as text lines under 'Unit N' headings."""
+    if all(u.get("description") for u in units):
+        return
+    buf, cur = {}, None
+    for page in pdf.pages:
+        for line in (page.extract_text() or "").splitlines():
+            m = _UNIT_HEAD.match(line)
+            if m:
+                cur = _unit_no(m.group(1))
+                if cur:
+                    buf.setdefault(cur, []).append(m.group(2))
+                continue
+            if cur is None or not line.strip():
+                continue
+            if STOP_RE.match(line):
+                cur = None
+                continue
+            buf[cur].append(line)
+    for u in units:
+        if u.get("description"):
+            continue
+        n = _unit_no(u["unit_code"])
+        text = _clean(" ".join(buf.get(n, [])))
+        if len(text) >= 20:
+            u["description"] = text[:4000]
+
+
 def parse_syllabus(data: bytes):
     if not data[:5] == b"%PDF-":
         raise SyllabusError("This file is not a PDF")
@@ -216,6 +249,7 @@ def parse_syllabus(data: bytes):
             for k, v in ocr.items():
                 subject[k] = subject[k] or v
         units = _find_unit_rows(pdf)
+        _fill_topics(pdf, units)
         cos = _find_cos(pdf)
     total = round(sum(u["weight_percent"] for u in units), 2)
     warnings = []

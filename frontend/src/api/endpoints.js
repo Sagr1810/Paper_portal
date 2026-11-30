@@ -108,3 +108,31 @@ export const dashboardApi = {
 export const auditApi = {
   list: (params) => api.get('/audit', { params }),
 }
+
+export const templateUploadApi = {
+  upload: (formData, dryRun) => api.post('/papers/upload-template', formData, { params: { dry_run: dryRun ? 'true' : 'false' } }),
+}
+
+export const templateFilesApi = {
+  list: () => api.get('/papers/upload-template/files'),
+  download: (name) => api.get('/papers/upload-template/files/' + encodeURIComponent(name), { responseType: 'blob' }),
+}
+
+export const templateCosApi = {
+  list: (subjectId) => api.get('/papers/upload-template/cos', { params: { subject_id: subjectId } }),
+}
+
+export const savedTargetsApi = {
+  get: (paperId) => api.get('/papers/' + paperId + '/saved-targets'),
+}
+
+export const templateAdminApi = {
+  upload: (fd, dry) => api.post('/master/exam-configs/upload', fd, { params: { dry_run: dry ? 'true' : 'false' } }),
+  update: (id, data) => api.patch('/master/exam-configs/' + id, data),
+  remove: (id) => api.delete('/master/exam-configs/' + id),
+  bulkRemove: (ids) => api.post('/master/exam-configs/bulk-delete', { ids }),
+}
+
+export const unitRemarksApi = {
+  get: (paperId) => api.get('/papers/' + paperId + '/unit-remarks'),
+}
